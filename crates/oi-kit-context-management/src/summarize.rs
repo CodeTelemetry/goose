@@ -390,3 +390,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "summarize_pilot_overlay.rs"]
+mod pilot_overlay;
