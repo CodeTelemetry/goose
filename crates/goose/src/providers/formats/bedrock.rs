@@ -922,6 +922,48 @@ mod tests {
     }
 
     #[test]
+    fn test_to_bedrock_tool_flattens_top_level_combinators() -> Result<()> {
+        let tool = Tool::new(
+            "pages_create",
+            "Create a page",
+            serde_json::Map::from_iter([
+                ("type".to_string(), json!("object")),
+                (
+                    "properties".to_string(),
+                    json!({"book_id": {"type": "integer"}, "chapter_id": {"type": "integer"}}),
+                ),
+                (
+                    "anyOf".to_string(),
+                    json!([{"required": ["book_id"]}, {"required": ["chapter_id"]}]),
+                ),
+            ]),
+        );
+
+        let bedrock_tool = to_bedrock_tool(&tool)?;
+        let spec = bedrock_tool
+            .as_tool_spec()
+            .expect("expected Bedrock tool specification");
+        assert_eq!(
+            spec.description(),
+            Some("Input constraint: Provide parameters for at least one of: (book_id) or (chapter_id).\n\nCreate a page")
+        );
+        let schema = spec
+            .input_schema()
+            .expect("expected input schema")
+            .as_json()
+            .expect("expected JSON input schema");
+        assert_eq!(
+            from_bedrock_json(schema)?,
+            json!({
+                "type": "object",
+                "properties": {"book_id": {"type": "integer"}, "chapter_id": {"type": "integer"}}
+            })
+        );
+
+        Ok(())
+    }
+
+    #[test]
     fn test_to_bedrock_tool_rejects_schema_key_collision_after_sanitization() {
         let mut properties = serde_json::Map::new();
         properties.insert("prompt".to_string(), json!({"type": "string"}));
@@ -1755,3 +1797,7 @@ mod tests {
         assert!(response_result.content().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "bedrock_pilot_tests.rs"]
+mod pilot_tests;
