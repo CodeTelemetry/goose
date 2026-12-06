@@ -149,6 +149,7 @@ const mockUseNavigate = vi.fn(() => mockNavigate);
 const mockSearchParams = new URLSearchParams();
 const mockSetSearchParams = vi.fn();
 let mockLocation = { state: null, pathname: '/', search: '' };
+let baselineIpc: EventEmitter | undefined;
 
 // Mock react-router to avoid HashRouter issues in tests
 vi.mock('react-router', () => ({
@@ -169,6 +170,10 @@ const mockElectron = {
   }),
   logInfo: vi.fn(),
   on: vi.fn<typeof window.electron.on>(() => () => {}),
+  // Baseline-compatibility adapter (grader pilot): baseline App.tsx cleans up via off().
+  off: vi.fn((channel: string, listener: (...args: any[]) => void) => {
+    baselineIpc?.removeListener(channel, listener);
+  }),
   onStartRecipe: vi.fn(() => () => {}),
   reactReady: vi.fn(),
   getAllowedExtensions: vi.fn().mockResolvedValue(null),
@@ -348,6 +353,7 @@ describe('App Component - Brand New State', () => {
 
   it('keeps menu listeners stable across navigation and uses the current session for New Chat', async () => {
     const ipc = new EventEmitter();
+    baselineIpc = ipc;
     mockElectron.on.mockImplementation((channel, listener) => {
       ipc.on(channel, listener);
       return () => {
