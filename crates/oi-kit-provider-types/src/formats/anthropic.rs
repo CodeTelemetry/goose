@@ -4819,3 +4819,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "anthropic_pilot_tests.rs"]
+mod pilot_tests;

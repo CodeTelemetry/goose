@@ -1805,3 +1805,7 @@ mod tests {
         assert!(response_result.content().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "bedrock_pilot_tests.rs"]
+mod pilot_tests;
