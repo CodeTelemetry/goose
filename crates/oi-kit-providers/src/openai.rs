@@ -1895,6 +1895,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_limit_explicit_override_beats_advertised_window() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [{ "id": "auto", "context_length": 262_144 }]
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let provider = make_provider_with_custom_models(
+            &server.uri(),
+            "v1/chat/completions",
+            vec!["auto".to_string()],
+        );
+
+        assert_eq!(
+            provider.get_context_limit("auto", Some(50_000)).await,
+            50_000
+        );
+        assert_eq!(provider.get_context_limit("auto", None).await, 4096);
+    }
+
+    #[tokio::test]
     async fn context_limit_caches_failed_models_probe() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
