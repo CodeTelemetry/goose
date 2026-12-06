@@ -620,6 +620,36 @@ mod tests {
 
             assert_eq!(permission.fields.kind, Some(expected));
         }
+
+        #[test_case("shell", ToolKind::Execute; "bare shell")]
+        #[test_case("developer__shell", ToolKind::Execute; "prefixed shell")]
+        #[test_case("write", ToolKind::Edit; "bare write")]
+        #[test_case("developer__write", ToolKind::Edit; "prefixed write")]
+        #[test_case("edit", ToolKind::Edit; "bare edit")]
+        #[test_case("developer__edit", ToolKind::Edit; "prefixed edit")]
+        #[test_case("read", ToolKind::Read; "bare read")]
+        #[test_case("developer__read", ToolKind::Read; "prefixed read")]
+        #[test_case("tree", ToolKind::Read; "bare tree")]
+        #[test_case("developer__tree", ToolKind::Read; "prefixed tree")]
+        #[test_case("read_image", ToolKind::Read; "bare read_image")]
+        #[test_case("developer__read_image", ToolKind::Read; "prefixed read_image")]
+        #[test_case("other__shell", ToolKind::Other; "non developer extension shell")]
+        #[test_case("context7__search", ToolKind::Other; "external mcp tool")]
+        fn kind_matches_initial_tool_call(tool_name: &str, expected: ToolKind) {
+            let request = ToolRequest {
+                id: "req_1".to_string(),
+                tool_call: Ok(CallToolRequestParams::new(tool_name.to_string())),
+                metadata: None,
+                tool_meta: None,
+            };
+
+            let initial = build_initial_tool_call(&request, false);
+            let permission =
+                build_permission_tool_call_update("req_1", tool_name, serde_json::Map::new(), None);
+
+            assert_eq!(permission.fields.kind, Some(initial.kind));
+            assert_eq!(initial.kind, expected);
+        }
     }
 
     mod goose_tool_call_meta {
