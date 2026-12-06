@@ -153,6 +153,40 @@ async fn stop_hooks_allow_block_and_skip_non_stop_exits() -> Result<()> {
     Ok(())
 }
 
+// Independent verification overlay for aaif-goose/goose#13975 (not part of the PR):
+// a response stopped for repetition must not be continued by a blocking Stop hook.
+#[tokio::test]
+async fn stop_hook_skips_repetition_stop() -> Result<()> {
+    let blocked = HookTestEnv::new("Stop", LOG_AND_BLOCK_SCRIPT);
+    let (pipeline, api) = test_pipeline().await?;
+    let pipeline = pipeline
+        .with_hook_manager(blocked.hook_manager())
+        .with_stop_hook_block_cap(2);
+    api.on("go").reply("again ".repeat(400));
+    api.on("not done yet").reply("again ".repeat(400));
+
+    let result = pipeline.run(["go"]).await?;
+
+    assert_eq!(api.call_count(), 1);
+    assert_eq!(blocked.invocations(), 0);
+    assert!(result
+        .conversation()
+        .messages()
+        .iter()
+        .any(|message| message.role == Role::Assistant
+            && message.as_concat_text().starts_with("again again")));
+    assert!(result.conversation().last().is_some_and(|message| {
+        message.content.iter().any(|content| {
+            matches!(
+                content,
+                MessageContent::SystemNotification(notification)
+                    if notification.msg.contains("kept repeating")
+            )
+        })
+    }));
+    Ok(())
+}
+
 #[tokio::test]
 async fn stop_hook_receives_complete_user_visible_assistant_response() -> Result<()> {
     let same_id = HookTestEnv::new("Stop", RECORD_AND_ALLOW_SCRIPT);
