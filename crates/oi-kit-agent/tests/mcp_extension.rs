@@ -402,24 +402,51 @@ async fn main() -> Result<()> {
     }
     runs_a_turn_against_a_stdio_server().await?;
     println!("test runs_a_turn_against_a_stdio_server ... ok");
-    let legacy = ["server/discover", "initialize", "tools/list"];
-    tokio::time::timeout(Duration::from_secs(25), async {
-        for (mode, restarts) in [
-            ("exit", true),
-            ("reply-then-exit", true),
-            ("method-not-found", false),
-            ("invalid-params", false),
-            ("timeout", false),
-        ] {
-            checks_stdio_handshake(mode, &legacy, restarts).await?;
-            println!("test stdio_handshake_{mode} ... ok");
+    // Grader pilot overlay: run every handshake case in isolation and report each
+    // outcome, so a failing case does not hide the result of the following ones.
+    let legacy = vec!["server/discover", "initialize", "tools/list"];
+    let cases: Vec<(&'static str, Vec<&'static str>, bool)> = vec![
+        ("exit", legacy.clone(), true),
+        ("reply-then-exit", legacy.clone(), true),
+        ("method-not-found", legacy.clone(), false),
+        ("invalid-params", legacy.clone(), false),
+        ("timeout", legacy, false),
+        ("modern", vec!["server/discover", "tools/list"], false),
+        (
+            "failed-restart",
+            vec!["server/discover", "initialize"],
+            true,
+        ),
+    ];
+    let total = cases.len();
+    let mut failed = Vec::new();
+    for (mode, expected, restarts) in cases {
+        let outcome = tokio::spawn(tokio::time::timeout(Duration::from_secs(25), async move {
+            checks_stdio_handshake(mode, &expected, restarts).await
+        }))
+        .await;
+        match outcome {
+            Ok(Ok(Ok(()))) => println!("test stdio_handshake_{mode} ... ok"),
+            Ok(Ok(Err(error))) => {
+                println!("test stdio_handshake_{mode} ... FAILED: {error:#}");
+                failed.push(mode);
+            }
+            Ok(Err(_)) => {
+                println!("test stdio_handshake_{mode} ... FAILED: timed out after 25s");
+                failed.push(mode);
+            }
+            Err(panic) => {
+                println!("test stdio_handshake_{mode} ... FAILED: panicked: {panic}");
+                failed.push(mode);
+            }
         }
-        checks_stdio_handshake("modern", &["server/discover", "tools/list"], false).await?;
-        println!("test stdio_handshake_modern ... ok");
-        checks_stdio_handshake("failed-restart", &["server/discover", "initialize"], true).await?;
-        println!("test stdio_handshake_failed-restart ... ok");
-        Ok::<(), anyhow::Error>(())
-    })
-    .await??;
+    }
+    println!(
+        "test result: {} handshake cases passed; {} failed {:?}",
+        total - failed.len(),
+        failed.len(),
+        failed
+    );
+    anyhow::ensure!(failed.is_empty(), "failed handshake cases: {failed:?}");
     Ok(())
 }
