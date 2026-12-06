@@ -1202,6 +1202,105 @@ mod tests {
         assert!(!path.exists());
     }
 
+    // Grader-pilot overlay (test-only): the same seam driven by a real
+    // file-backed secret store instead of a recording closure.
+    fn pilot_file_config(dir: &std::path::Path) -> Config {
+        Config::new_with_file_secrets(dir.join("config.yaml"), dir.join("secrets.yaml")).unwrap()
+    }
+
+    fn pilot_stores_generated_key(id: &str) -> bool {
+        load_provider(id).unwrap().config.api_key_env == generate_api_key_name(id)
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_file_store_deletes_generated_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let config = pilot_file_config(temp_dir.path());
+        let key = generate_api_key_name("custom_pf");
+        config.set_secret(&key, &"fake-value".to_string()).unwrap();
+        config
+            .set_secret("UNRELATED_KEY", &"other".to_string())
+            .unwrap();
+
+        write_provider_with_key_env("custom_pf", &key);
+        assert!(pilot_stores_generated_key("custom_pf"));
+        let path = custom_providers_dir().join("custom_pf.json");
+
+        remove_custom_provider_with("custom_pf", true, |k| config.delete_secret(k)).unwrap();
+
+        assert!(!path.exists());
+        assert!(config.get_secret::<String>(&key).is_err());
+        assert_eq!(
+            config.get_secret::<String>("UNRELATED_KEY").unwrap(),
+            "other"
+        );
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_file_store_absent_key_succeeds() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let config = pilot_file_config(temp_dir.path());
+
+        write_provider_with_key_env("custom_gone", &generate_api_key_name("custom_gone"));
+        let path = custom_providers_dir().join("custom_gone.json");
+
+        remove_custom_provider_with("custom_gone", true, |k| config.delete_secret(k)).unwrap();
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_file_store_keeps_shared_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let config = pilot_file_config(temp_dir.path());
+        config
+            .set_secret("OPENAI_API_KEY", &"shared".to_string())
+            .unwrap();
+
+        write_provider_with_key_env("custom_shared", "OPENAI_API_KEY");
+        let stores_generated_key = pilot_stores_generated_key("custom_shared");
+        assert!(!stores_generated_key);
+        let path = custom_providers_dir().join("custom_shared.json");
+
+        remove_custom_provider_with("custom_shared", stores_generated_key, |k| {
+            config.delete_secret(k)
+        })
+        .unwrap();
+
+        assert!(!path.exists());
+        assert_eq!(
+            config.get_secret::<String>("OPENAI_API_KEY").unwrap(),
+            "shared"
+        );
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_unreadable_store_keeps_definition() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let store_dir = temp_dir.path().join("store");
+        std::fs::create_dir_all(store_dir.join("secrets.yaml")).unwrap();
+        let config = pilot_file_config(&store_dir);
+
+        write_provider_with_key_env("custom_ro", &generate_api_key_name("custom_ro"));
+        let path = custom_providers_dir().join("custom_ro.json");
+
+        let result = remove_custom_provider_with("custom_ro", true, |k| config.delete_secret(k));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            path.exists(),
+            "provider definition was removed with its key"
+        );
+    }
+
     #[test]
     fn test_load_provider_rejects_path_segments() {
         assert!(load_provider("custom_../secret").is_err());
