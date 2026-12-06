@@ -1664,6 +1664,69 @@ mod tests {
         assert!(!should_enable_caching(&non_claude, &config));
     }
 
+    fn request_cache_points(model: &ModelConfig, setting: Option<&str>) -> (usize, usize) {
+        let _env = env_lock::lock_env([("BEDROCK_ENABLE_CACHING", setting)]);
+        if setting.is_none() {
+            assert!(
+                matches!(
+                    crate::config::Config::global().get_param::<bool>("BEDROCK_ENABLE_CACHING"),
+                    Err(crate::config::ConfigError::NotFound(_))
+                ),
+                "precondition: BEDROCK_ENABLE_CACHING must be unset in the global config"
+            );
+        }
+        let (provider, _) = create_mock_provider_and_model(&model.model_name);
+        let messages = vec![Message::user().with_text("hello")];
+        let parts = provider
+            .build_request_parts(model, "system", &messages, &[])
+            .unwrap();
+        let system = parts
+            .system_blocks
+            .iter()
+            .filter(|block| matches!(block, bedrock::SystemContentBlock::CachePoint(_)))
+            .count();
+        let message = parts
+            .messages
+            .iter()
+            .flat_map(|message| message.content())
+            .filter(|block| matches!(block, bedrock::ContentBlock::CachePoint(_)))
+            .count();
+        (system, message)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn request_cache_points_follow_default_policy_and_overrides() {
+        let supported = ModelConfig::new(BEDROCK_DEFAULT_MODEL);
+        let unknown = ModelConfig::new("us.anthropic.claude-unknown");
+        let non_claude = ModelConfig::new("amazon.titan-text-express-v1");
+        let one_shot = supported
+            .clone()
+            .with_merged_request_params(HashMap::from([(
+                "disable_prompt_cache".to_string(),
+                serde_json::json!(true),
+            )]));
+
+        assert_eq!(request_cache_points(&supported, None), (1, 1));
+        assert_eq!(request_cache_points(&unknown, None), (0, 0));
+        assert_eq!(request_cache_points(&non_claude, None), (0, 0));
+        assert_eq!(request_cache_points(&one_shot, None), (0, 0));
+        assert_eq!(request_cache_points(&supported, Some("false")), (0, 0));
+        assert_eq!(request_cache_points(&unknown, Some("true")), (1, 1));
+        assert_eq!(request_cache_points(&non_claude, Some("true")), (0, 0));
+        assert_eq!(request_cache_points(&one_shot, Some("true")), (0, 0));
+    }
+
+    #[test]
+    fn bedrock_caching_setup_key_leaves_per_model_default() {
+        let caching = BedrockProvider::metadata()
+            .config_keys
+            .into_iter()
+            .find(|key| key.name == "BEDROCK_ENABLE_CACHING")
+            .unwrap();
+        assert_eq!(caching.default, None);
+    }
+
     #[tokio::test]
     async fn test_post_mantle_streaming_missing_region() {
         let (provider, _) = create_mock_provider_and_model("openai.gpt-5.5");
