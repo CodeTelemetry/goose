@@ -213,3 +213,129 @@ mod tests {
         );
     }
 }
+
+// Test-only overlay from the Code Telemetry grader pilot for PR #13603: checks
+// what `IsolatedPathRoot` restores on drop and where its isolation stops.
+// Run alone with the `isolated_root_overlay` filter so no other test moves the
+// process environment while these read the caller's values.
+#[cfg(test)]
+mod isolated_root_overlay_13603 {
+    use super::{is_isolated, IsolatedPathRoot, Paths};
+    use crate::config::Config;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::Duration;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    type Ambient = (
+        Option<std::ffi::OsString>,
+        Option<std::ffi::OsString>,
+        Option<std::ffi::OsString>,
+        std::path::PathBuf,
+    );
+
+    /// The caller's values, read under the environment lock so a guard held by
+    /// a concurrently running test cannot be mistaken for them.
+    fn ambient() -> Ambient {
+        let _lock = env_lock::lock_env(Vec::<(&str, Option<&str>)>::new());
+        (
+            std::env::var_os("GOOSE_PATH_ROOT"),
+            std::env::var_os("HOME"),
+            std::env::var_os("INSTA_WORKSPACE_ROOT"),
+            Paths::config_dir(),
+        )
+    }
+
+    #[test]
+    fn guard_drop_restores_caller_env_and_removes_temp_root() {
+        let _serial = serial();
+        let before = ambient();
+        let before_config_dir = before.3.clone();
+        assert!(!is_isolated());
+
+        let temp_root = {
+            let _root = IsolatedPathRoot::new();
+            assert!(is_isolated());
+            let temp_root = Paths::path_root().expect("the guard pins an absolute root");
+            assert!(temp_root.is_dir());
+            assert_eq!(
+                std::env::var_os("HOME"),
+                Some(temp_root.clone().into_os_string())
+            );
+            assert_eq!(Paths::config_dir(), temp_root.join("config"));
+            assert_ne!(Paths::config_dir(), before_config_dir);
+            assert!(Config::global()
+                .path()
+                .starts_with(&*temp_root.to_string_lossy()));
+            temp_root
+        };
+
+        assert!(!is_isolated());
+        assert_eq!(ambient(), before);
+        assert!(!temp_root.exists());
+    }
+
+    #[test]
+    fn global_config_outside_a_guard_is_unchanged_by_a_guard() {
+        let _serial = serial();
+        let outside: &'static Config = Config::global();
+        let inside_path = {
+            let _root = IsolatedPathRoot::new();
+            let inside = Config::global();
+            assert!(!std::ptr::eq(inside, outside));
+            assert!(std::ptr::eq(inside, Config::global()));
+            inside.path()
+        };
+        assert!(std::ptr::eq(Config::global(), outside));
+        assert_ne!(Config::global().path(), inside_path);
+    }
+
+    #[test]
+    fn guard_isolation_is_per_thread_for_config_but_process_wide_for_env() {
+        let _serial = serial();
+        let outside = Config::global() as *const Config as usize;
+        let _root = IsolatedPathRoot::new();
+        let pinned = Paths::path_root().unwrap();
+        let (isolated, root, config) = std::thread::spawn(|| {
+            (
+                is_isolated(),
+                Paths::path_root(),
+                Config::global() as *const Config as usize,
+            )
+        })
+        .join()
+        .unwrap();
+        assert!(!isolated);
+        assert_eq!(root, Some(pinned));
+        assert_eq!(config, outside);
+    }
+
+    #[test]
+    fn guards_on_different_threads_serialize() {
+        let _serial = serial();
+        let released = Arc::new(AtomicBool::new(false));
+        let first = IsolatedPathRoot::new();
+        let first_root = Paths::path_root().unwrap();
+        let flag = Arc::clone(&released);
+        let waiter = std::thread::spawn(move || {
+            let _second = IsolatedPathRoot::new();
+            (flag.load(Ordering::SeqCst), Paths::path_root().unwrap())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        released.store(true, Ordering::SeqCst);
+        drop(first);
+        let (saw_release, second_root) = waiter.join().unwrap();
+        assert!(
+            saw_release,
+            "the second guard was taken while the first was alive"
+        );
+        assert_ne!(second_root, first_root);
+    }
+}
