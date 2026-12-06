@@ -225,6 +225,75 @@ pub async fn create_token_counter() -> Result<TokenCounter, String> {
 }
 
 #[cfg(test)]
+mod embedded_resource_accounting {
+    use super::*;
+    use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+
+    const DOC: &str = "# Notes\n\nSynthetic document body used to compare context accounting \
+        between a plain text tool result and the same text returned as an embedded resource.";
+
+    fn tool_message(content: Vec<ContentBlock>) -> Message {
+        Message::user().with_tool_response("tool-1", Ok(CallToolResult::success(content)))
+    }
+
+    #[tokio::test]
+    async fn embres_resource_tokens_match_text() {
+        let counter = create_token_counter().await.unwrap();
+        let as_text = counter.count_message_tokens(&tool_message(vec![ContentBlock::text(DOC)]));
+        let as_resource =
+            counter.count_message_tokens(&tool_message(vec![ContentBlock::embedded_text(
+                "file:///notes.md",
+                DOC,
+            )]));
+        assert!(as_text > TOKENS_PER_MESSAGE);
+        assert_eq!(as_resource, as_text);
+    }
+
+    #[tokio::test]
+    async fn embres_mixed_resource_tokens_match_text() {
+        let counter = create_token_counter().await.unwrap();
+        let joined = format!("before\n{DOC}\nafter");
+        let as_text =
+            counter.count_message_tokens(&tool_message(vec![ContentBlock::text(joined.as_str())]));
+        let mixed = counter.count_message_tokens(&tool_message(vec![
+            ContentBlock::text("before"),
+            ContentBlock::embedded_text("file:///notes.md", DOC),
+            ContentBlock::embedded_text("file:///empty.md", ""),
+            ContentBlock::text("after"),
+        ]));
+        assert_eq!(mixed, as_text);
+    }
+
+    #[tokio::test]
+    async fn embres_empty_resource_only_controls() {
+        let counter = create_token_counter().await.unwrap();
+        let empty_only = tool_message(vec![ContentBlock::embedded_text("file:///empty.md", "")]);
+        assert_eq!(empty_only.content[0].as_tool_response_text(), None);
+        assert_eq!(
+            counter.count_message_tokens(&empty_only),
+            TOKENS_PER_MESSAGE
+        );
+        let no_content = tool_message(vec![]);
+        assert_eq!(
+            counter.count_message_tokens(&no_content),
+            TOKENS_PER_MESSAGE
+        );
+        let image_only = tool_message(vec![ContentBlock::image("aGVsbG8=", "image/png")]);
+        assert_eq!(
+            counter.count_message_tokens(&image_only),
+            TOKENS_PER_MESSAGE
+        );
+        let blob = ContentBlock::resource(
+            ResourceContents::blob("aGVsbG8=", "file:///hello.txt").with_mime_type("text/plain"),
+        );
+        assert_eq!(
+            tool_message(vec![blob]).content[0].as_tool_response_text(),
+            Some("hello".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
