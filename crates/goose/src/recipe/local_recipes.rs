@@ -304,6 +304,132 @@ mod tests {
         assert!(!error.contains("is not a json or yaml file"), "{error}");
     }
 
+    // Grader pilot overlay (test-only): the same scenarios with GOOSE_PATH_ROOT
+    // and HOME redirected into a temp dir, so no real config dir is consulted.
+    struct PilotEnv {
+        recipes: tempfile::TempDir,
+        _root: tempfile::TempDir,
+        _guard: env_lock::EnvGuard<'static>,
+    }
+
+    fn pilot_env(recipe_names: &[&str]) -> PilotEnv {
+        let recipes = tempfile::tempdir().unwrap();
+        for name in recipe_names {
+            write_recipe(&recipes.path().join(format!("{name}.yaml")), name, "body");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let recipes_str = recipes.path().display().to_string();
+        let root_str = root.path().display().to_string();
+        let guard = env_lock::lock_env([
+            (GOOSE_RECIPE_PATH_ENV_VAR, Some(recipes_str)),
+            ("GOOSE_PATH_ROOT", Some(root_str.clone())),
+            ("HOME", Some(root_str)),
+        ]);
+        PilotEnv {
+            recipes,
+            _root: root,
+            _guard: guard,
+        }
+    }
+
+    fn pilot_error(name: &str) -> String {
+        match load_local_recipe_file(name) {
+            Ok(_) => panic!("{name} should not resolve"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn pilot_isolated_dotted_name_resolves_to_its_file() {
+        let env = pilot_env(&["handbook.v2", "handbook"]);
+
+        let loaded = load_local_recipe_file("handbook.v2").unwrap();
+
+        assert_eq!(
+            loaded.file_path.canonicalize().unwrap(),
+            env.recipes
+                .path()
+                .join("handbook.v2.yaml")
+                .canonicalize()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn pilot_isolated_plain_name_resolves_to_its_file() {
+        let env = pilot_env(&["handbook"]);
+
+        let loaded = load_local_recipe_file("handbook").unwrap();
+
+        assert_eq!(
+            loaded.file_path.canonicalize().unwrap(),
+            env.recipes
+                .path()
+                .join("handbook.yaml")
+                .canonicalize()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn pilot_explicit_existing_txt_path_keeps_format_error() {
+        let env = pilot_env(&["foo"]);
+        let txt = env.recipes.path().join("foo.txt");
+        fs::write(&txt, "not a recipe").unwrap();
+
+        let error = pilot_error(&txt.display().to_string());
+
+        assert!(error.contains("is not a json or yaml file"), "{error}");
+    }
+
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn pilot_bare_existing_txt_name_keeps_format_error() {
+        let _env = pilot_env(&[]);
+        let name = "pilot-14010-foo.txt";
+        let _cleanup = RemoveOnDrop(PathBuf::from(name));
+        fs::write(name, "not a recipe").unwrap();
+
+        let error = pilot_error(name);
+
+        assert!(error.contains("is not a json or yaml file"), "{error}");
+    }
+
+    #[test]
+    fn pilot_absent_dotted_name_reports_search_dirs() {
+        let env = pilot_env(&["present"]);
+        let recipes_dir = env.recipes.path().canonicalize().unwrap();
+
+        let error = pilot_error("absent.v2");
+
+        assert!(error.contains("Failed to retrieve absent.v2"), "{error}");
+        assert!(
+            error.contains(&recipes_dir.display().to_string()),
+            "{error}"
+        );
+        assert!(!error.contains("is not a json or yaml file"), "{error}");
+    }
+
+    #[test]
+    fn pilot_absent_txt_name_reports_search_dirs() {
+        let _env = pilot_env(&["present"]);
+
+        let error = pilot_error("pilot-14010-absent.txt");
+
+        assert!(
+            error.contains("Failed to retrieve pilot-14010-absent.txt"),
+            "{error}"
+        );
+        assert!(!error.contains("is not a json or yaml file"), "{error}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn listed_recipe_replaced_by_symlink_is_not_saved() {
