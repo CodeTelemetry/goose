@@ -372,9 +372,20 @@ pub fn update_custom_provider(params: UpdateCustomProviderParams) -> Result<()> 
 pub fn remove_custom_provider(id: &str) -> Result<()> {
     let config = Config::global();
     let loaded_provider = load_provider(id)?;
-    let api_key_env = loaded_provider.config.api_key_env;
-    if api_key_env == generate_api_key_name(id) {
-        let _ = config.delete_secret(&api_key_env);
+    let stores_generated_key = loaded_provider.config.api_key_env == generate_api_key_name(id);
+    remove_custom_provider_with(id, stores_generated_key, |key| config.delete_secret(key))
+}
+
+// Grader-pilot baseline reproducer: the PR's injection seam with the
+// pre-fix (60ff58bfc) semantics kept verbatim - the delete error is
+// discarded with `let _ =` and the definition is removed regardless.
+fn remove_custom_provider_with(
+    id: &str,
+    stores_generated_key: bool,
+    delete_secret: impl FnOnce(&str) -> std::result::Result<(), crate::config::ConfigError>,
+) -> Result<()> {
+    if stores_generated_key {
+        let _ = delete_secret(&generate_api_key_name(id));
     }
 
     let file_path = custom_provider_file_path(id)?;
@@ -1089,6 +1100,191 @@ mod tests {
 
         remove_custom_provider("custom_z.ai").unwrap();
         assert!(!custom_providers_dir().join("custom_z.ai.json").exists());
+    }
+
+    fn write_provider_with_key_env(id: &str, api_key_env: &str) {
+        let custom_dir = custom_providers_dir();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let content = format!(
+            r#"{{
+  "name": "{id}",
+  "engine": "openai",
+  "display_name": "{id}",
+  "description": null,
+  "api_key_env": "{api_key_env}",
+  "base_url": "https://example.invalid/v1",
+  "models": [],
+  "requires_auth": true
+}}"#
+        );
+        std::fs::write(custom_dir.join(format!("{id}.json")), content).unwrap();
+    }
+
+    #[test]
+    fn test_remove_custom_provider_keeps_the_definition_when_the_key_delete_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+
+        write_provider_with_key_env("custom_keep", &generate_api_key_name("custom_keep"));
+        let path = custom_providers_dir().join("custom_keep.json");
+        assert!(path.exists());
+
+        let error = remove_custom_provider_with("custom_keep", true, |_| {
+            Err(crate::config::ConfigError::KeyringError(
+                "the keyring is locked".to_string(),
+            ))
+        })
+        .unwrap_err();
+
+        // The definition names the secret, so it has to survive a failed delete:
+        // without it there is no way left to remove that key from goose.
+        assert!(
+            path.exists(),
+            "provider definition was removed with its key"
+        );
+        assert!(error.to_string().contains("custom_keep"), "{error}");
+        assert!(error.to_string().contains("keyring is locked"), "{error}");
+    }
+
+    #[test]
+    fn test_remove_custom_provider_reports_a_key_it_deletes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+
+        write_provider_with_key_env("custom_own", &generate_api_key_name("custom_own"));
+        let path = custom_providers_dir().join("custom_own.json");
+
+        let deleted = std::cell::RefCell::new(Vec::new());
+        remove_custom_provider_with("custom_own", true, |key| {
+            deleted.borrow_mut().push(key.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(*deleted.borrow(), vec![generate_api_key_name("custom_own")]);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_remove_custom_provider_leaves_a_hand_written_api_key_env_alone() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+
+        write_provider_with_key_env("custom_byo", "MY_OWN_PROVIDER_KEY");
+        let path = custom_providers_dir().join("custom_byo.json");
+
+        let deleted = std::cell::RefCell::new(Vec::new());
+        remove_custom_provider_with("custom_byo", false, |key| {
+            deleted.borrow_mut().push(key.to_string());
+            Ok(())
+        })
+        .unwrap();
+
+        // The user's own variable: goose neither set it nor owns it.
+        assert!(deleted.borrow().is_empty(), "{:?}", deleted.borrow());
+        assert!(!path.exists());
+    }
+
+    // Grader-pilot overlay (test-only): the same seam driven by a real
+    // file-backed secret store instead of a recording closure.
+    fn pilot_file_config(dir: &std::path::Path) -> Config {
+        Config::new_with_file_secrets(dir.join("config.yaml"), dir.join("secrets.yaml")).unwrap()
+    }
+
+    fn pilot_stores_generated_key(id: &str) -> bool {
+        load_provider(id).unwrap().config.api_key_env == generate_api_key_name(id)
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_file_store_deletes_generated_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let config = pilot_file_config(temp_dir.path());
+        let key = generate_api_key_name("custom_pf");
+        config.set_secret(&key, &"fake-value".to_string()).unwrap();
+        config
+            .set_secret("UNRELATED_KEY", &"other".to_string())
+            .unwrap();
+
+        write_provider_with_key_env("custom_pf", &key);
+        assert!(pilot_stores_generated_key("custom_pf"));
+        let path = custom_providers_dir().join("custom_pf.json");
+
+        remove_custom_provider_with("custom_pf", true, |k| config.delete_secret(k)).unwrap();
+
+        assert!(!path.exists());
+        assert!(config.get_secret::<String>(&key).is_err());
+        assert_eq!(
+            config.get_secret::<String>("UNRELATED_KEY").unwrap(),
+            "other"
+        );
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_file_store_absent_key_succeeds() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let config = pilot_file_config(temp_dir.path());
+
+        write_provider_with_key_env("custom_gone", &generate_api_key_name("custom_gone"));
+        let path = custom_providers_dir().join("custom_gone.json");
+
+        remove_custom_provider_with("custom_gone", true, |k| config.delete_secret(k)).unwrap();
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_file_store_keeps_shared_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let config = pilot_file_config(temp_dir.path());
+        config
+            .set_secret("OPENAI_API_KEY", &"shared".to_string())
+            .unwrap();
+
+        write_provider_with_key_env("custom_shared", "OPENAI_API_KEY");
+        let stores_generated_key = pilot_stores_generated_key("custom_shared");
+        assert!(!stores_generated_key);
+        let path = custom_providers_dir().join("custom_shared.json");
+
+        remove_custom_provider_with("custom_shared", stores_generated_key, |k| {
+            config.delete_secret(k)
+        })
+        .unwrap();
+
+        assert!(!path.exists());
+        assert_eq!(
+            config.get_secret::<String>("OPENAI_API_KEY").unwrap(),
+            "shared"
+        );
+    }
+
+    #[test]
+    fn test_remove_custom_provider_pilot_unreadable_store_keeps_definition() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_root = temp_dir.path().display().to_string();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
+        let store_dir = temp_dir.path().join("store");
+        std::fs::create_dir_all(store_dir.join("secrets.yaml")).unwrap();
+        let config = pilot_file_config(&store_dir);
+
+        write_provider_with_key_env("custom_ro", &generate_api_key_name("custom_ro"));
+        let path = custom_providers_dir().join("custom_ro.json");
+
+        let result = remove_custom_provider_with("custom_ro", true, |k| config.delete_secret(k));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            path.exists(),
+            "provider definition was removed with its key"
+        );
     }
 
     #[test]
